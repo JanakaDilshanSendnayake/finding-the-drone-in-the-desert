@@ -26,13 +26,16 @@ from PIL import Image, ImageEnhance
 from tqdm import tqdm
 
 from .anomaly import load_scale, unit
-from .config import CLASSIFIER, CLASSIFIER_TEST, DETECTIONS, INDEX
+from .config import CLASSIFIER, CLASSIFIER_TEST, DETECTIONS, EXAMPLES, INDEX, MINED
 from .embed import PATCH, TILE, Compressor, dino_tiles, feature_path, load_model, load_photo, prefetch, spread
+from .index import mask_path
 
 SIZES = (30, 140)  # px, longest side
 MAX_ENLARGE = 2.5  # the small cut-outs turn to mush beyond this
 PASTES = 100  # per plane
+OFF_PLANE = 60  # ordinary patches sampled from each pasted tile
 ROUNDS = 3
+HARDEST = 5  # false alarms taken per photo in each round
 SPOTS = 10  # detections kept per photo
 APART = 4  # patches; closer detections count as one
 SIDE = TILE * PATCH
@@ -57,8 +60,7 @@ def cut_out(path: str, box: list[int]) -> Image.Image:
     x, y, w, h = box
     area = (x, y, x + w, y + h)
     plane = Image.open(path).convert("RGB").crop(area)
-    mask = Path(path).with_name(Path(path).stem + "_mask.png")
-    plane.putalpha(Image.open(mask).getchannel("A").crop(area))
+    plane.putalpha(Image.open(mask_path(Path(path))).getchannel("A").crop(area))
     return plane
 
 
@@ -83,42 +85,78 @@ def paste(ground: np.ndarray, plane: Image.Image, rng) -> tuple[np.ndarray, np.n
     return np.array(tile), cover
 
 
-def make_examples(planes: list[dict], grounds: list[str], paths: dict, seed: int) -> dict:
-    """Patch features with weight, plane index and label; each paste counts equally."""
-    model, compressor = load_model(), Compressor.load()
-    scale, rng = load_scale(), np.random.default_rng(seed)
-    cutouts = [cut_out(p["path"], p["box"]) for p in planes]
-    jobs = np.array([n for n in range(len(planes)) for _ in range(PASTES)])
-    rng.shuffle(jobs)
-    grounds = spread(grounds, len(jobs) // 5)
+def plane_patches(cover: torch.Tensor) -> torch.Tensor:
+    """Positives: patches at least half covered, or the best one if the plane is tiny."""
+    return cover >= min(0.5, cover.max().item())
 
-    def features(tile: np.ndarray) -> torch.Tensor:
-        _, _, tokens = next(iter(dino_tiles(model, torch.from_numpy(tile))))
-        x = torch.nn.functional.normalize(tokens - compressor.bias, dim=-1)
-        return unit(compressor.encode(x).cpu().numpy(), scale).flatten(0, 1)
+
+def tile_features(tile: np.ndarray, model, compressor: Compressor, scale) -> torch.Tensor:
+    """The same path as the stored features, including the loss from int8 compression."""
+    _, _, tokens = next(iter(dino_tiles(model, torch.from_numpy(tile))))
+    x = torch.nn.functional.normalize(tokens - compressor.bias, dim=-1)
+    return unit(compressor.encode(x).cpu().numpy(), scale).flatten(0, 1)
+
+
+def make_examples(planes: list[dict], grounds: list[str], paths: dict, seed: int) -> dict:
+    """Patch features x, labels y, weights w, and `who`: the plane each came from."""
+    model, compressor, scale = load_model(), Compressor.load(), load_scale()
+    rng = np.random.default_rng(seed)
+    cutouts = [cut_out(p["path"], p["box"]) for p in planes]
+    jobs = np.repeat(np.arange(len(planes)), PASTES)
+    rng.shuffle(jobs)
 
     x, y, w, who = [], [], [], []
-    with ThreadPoolExecutor(6) as pool:
-        photos = prefetch(pool, lambda i: load_photo(paths[i]).numpy(), grounds)
-        for n, (_, photo) in enumerate(tqdm(photos, total=len(grounds), desc="pasting")):
-            for plane in jobs[n * 5 : n * 5 + 5]:
-                top, left = (int(rng.integers(0, v - SIDE)) for v in photo.shape[:2])
-                ground = photo[top : top + SIDE, left : left + SIDE].copy()
-                tile, cover = paste(ground, cutouts[plane], rng)
-                cover = torch.from_numpy(cover).flatten().cuda()
-                with_plane, without = features(tile), features(ground)
-                on = cover >= min(0.5, cover.max().item())
-                off = (cover == 0).nonzero()[:, 0]
-                off = off[torch.randperm(len(off), device="cuda")[:60]]
-                for part, label in ((with_plane[on], 1), (without[on], 0), (with_plane[off], 0)):
-                    x.append(part)
-                    y += [label] * len(part)
-                    w += [(1 if label else 0.5) / len(part)] * len(part)
-                    who += [int(plane)] * len(part)
+    for plane, ground in zip(jobs, random_tiles(grounds, paths, len(jobs), rng)):
+        tile, cover = paste(ground, cutouts[plane], rng)
+        cover = torch.from_numpy(cover).flatten().cuda()
+        with_plane = tile_features(tile, model, compressor, scale)
+        without = tile_features(ground, model, compressor, scale)
+        on = plane_patches(cover)
+        off = (cover == 0).nonzero()[:, 0]
+        off = off[torch.randperm(len(off), device="cuda")[:OFF_PLANE]]
+        # Negatives: the same ground before pasting, and the rest of the pasted tile.
+        for part, label in ((with_plane[on], 1), (without[on], 0), (with_plane[off], 0)):
+            x.append(part)
+            y += [label] * len(part)
+            w += [(1 if label else 0.5) / len(part)] * len(part)  # each paste counts equally
+            who += [int(plane)] * len(part)
     return {
         "x": torch.cat(x), "y": torch.tensor(y, device="cuda").float(),
         "w": torch.tensor(w, device="cuda").float(), "who": torch.tensor(who, device="cuda"),
     }
+
+
+def random_tiles(grounds: list[str], paths: dict, count: int, rng, per_photo: int = 5):
+    grounds = spread(grounds, count // per_photo)
+    with ThreadPoolExecutor(6) as pool:
+        photos = prefetch(pool, lambda i: load_photo(paths[i]).numpy(), grounds)
+        for _, photo in tqdm(photos, total=len(grounds), desc="pasting"):
+            for _ in range(per_photo):
+                top, left = (int(rng.integers(0, v - SIDE)) for v in photo.shape[:2])
+                yield photo[top : top + SIDE, left : left + SIDE].copy()
+
+
+def ordinary_patches(scans: list[str], scale, each: int = 60) -> torch.Tensor:
+    """Random patches from every scan, shape (photos, each, 128)."""
+
+    def sample(n):
+        q = np.load(feature_path(scans[n]), mmap_mode="r").reshape(-1, 128)
+        return q[np.random.default_rng(n).choice(len(q), each, replace=False)]
+
+    with ThreadPoolExecutor(6) as pool:
+        return unit(np.stack(list(pool.map(sample, range(len(scans))))), scale)
+
+
+# ---- keeping training and testing apart ----
+
+
+def held_out_folds(planes: list[dict]) -> list[set[int]]:
+    """The planes each model must NOT see: one plane, then one design, then none.
+    The last model is the one actually used for searching."""
+    designs = [design_of(p["id"]) for p in planes]
+    one_plane = [{n} for n in range(len(planes))]
+    one_design = [{n for n, d in enumerate(designs) if d == name} for name in DESIGNS]
+    return one_plane + one_design + [set()]
 
 
 def training_half(scans: list[str], planes: list[dict]) -> np.ndarray:
@@ -130,6 +168,20 @@ def training_half(scans: list[str], planes: list[dict]) -> np.ndarray:
 
 
 # ---- fitting and scoring ----
+
+
+def training_set(examples: dict, hidden: set[int], background, mistakes: list) -> tuple:
+    """Pasted examples minus the hidden planes, plus ordinary patches and past mistakes.
+    Each of those negative groups weighs as much as all the positives together."""
+    keep = ~torch.isin(examples["who"], torch.tensor(sorted(hidden), device="cuda"))
+    x, y, w = (examples[k][keep] for k in "xyw")
+    groups = [background.flatten(0, 1)] + ([torch.cat(mistakes)] if mistakes else [])
+    positives = w[y == 1].sum()
+    for g in groups:
+        x = torch.cat([x, g.float()])
+        y = torch.cat([y, torch.zeros(len(g), device="cuda")])
+        w = torch.cat([w, torch.full((len(g),), positives / len(g), device="cuda")])
+    return x, y, w
 
 
 def fit(x, y, w) -> torch.Tensor:
@@ -173,6 +225,52 @@ def sweep(ids: list[str], thetas: torch.Tensor, scale, desc: str):
     return torch.stack(values), torch.stack(places), torch.stack(features)
 
 
+def mine_and_refit(examples: dict, folds: list[set[int]], background, scans, train_half, scale):
+    """Fit every fold, search the scans, add its top false alarms as negatives, repeat.
+    Test folds only mine the training half; the last model mines every scan.
+    Yields (round, thetas, scores, places) after each search."""
+    everything = torch.ones_like(train_half)
+    allowed = [train_half] * (len(folds) - 1) + [everything]
+    mistakes = [[] for _ in folds]
+    for step in range(ROUNDS + 1):
+        thetas = torch.stack([
+            fit(*training_set(examples, hidden, background[seen], wrong))
+            for hidden, seen, wrong in zip(folds, allowed, mistakes)
+        ])
+        scores, places, features = sweep(scans, thetas, scale, f"round {step}")
+        yield step, thetas, scores, places
+        for m, seen in enumerate(allowed):
+            mistakes[m].append(features[seen, m, :HARDEST].flatten(0, 1))
+
+
+def evaluate(planes: list[dict], thetas: torch.Tensor, scores: torch.Tensor, train_half, scale) -> list[dict]:
+    """How many unseen scans contain something that outscores each held-out plane?"""
+    best_per_scan = scores[~train_half, :, 0]  # (judged scans, models)
+    results = []
+    for n, plane in enumerate(planes):
+        x, y, w, h = plane["box"]
+        grid = score_grid(unit(np.load(feature_path(plane["id"])), scale), thetas)
+        area = grid[:, y // PATCH : (y + h - 1) // PATCH + 1, x // PATCH : (x + w - 1) // PATCH + 1]
+        design = design_of(plane["id"])
+        for test, m in (("new angle", n), ("new design", len(planes) + list(DESIGNS).index(design))):
+            score = area[m].max()
+            results.append({
+                "id": plane["id"], "design": design, "test": test, "score": score.item(),
+                "ahead": int((best_per_scan[:, m] > score).sum()), "judged": len(best_per_scan),
+            })
+    return results
+
+
+def as_detections(scans: list[str], scores: torch.Tensor, places: torch.Tensor) -> pl.DataFrame:
+    """scores, places: (photos, spots) from one model. Best first."""
+    v, p = scores.flatten().cpu().numpy(), places.flatten().cpu().numpy()
+    spots = scores.shape[1]
+    return pl.DataFrame({
+        "id": np.repeat(scans, spots), "spot": np.tile(np.arange(spots), len(scans)),
+        "score": v, "x": p % 289 * PATCH, "y": p // 289 * PATCH,
+    }).filter(pl.col("score").is_finite()).sort("score", descending=True)
+
+
 def main() -> None:
     started = time.perf_counter()
     rgb = pl.read_parquet(INDEX).filter(pl.col("kind") == "rgb", pl.col("split") != "blind_test")
@@ -182,72 +280,31 @@ def main() -> None:
 
     in_training = training_half(scans, planes)
     train_half = torch.tensor(in_training, device="cuda")
-    half_ids = [i for i, t in zip(scans, in_training) if t]
-
     torch.manual_seed(0)
-    examples = make_examples(planes, half_ids, paths, seed=1)
+    examples = make_examples(planes, [i for i, t in zip(scans, in_training) if t], paths, seed=1)
+    background = ordinary_patches(scans, scale)
+    folds = held_out_folds(planes)
 
-    # Which planes each model must NOT see. The last model is the real one and sees all.
-    designs = [design_of(p["id"]) for p in planes]
-    hidden = [{n} for n in range(len(planes))]
-    hidden += [{n for n, d in enumerate(designs) if d == name} for name in DESIGNS]
-    hidden += [set()]
-    final = len(hidden) - 1
-
-    def ordinary(image_id):
-        r = np.random.default_rng(scans.index(image_id))
-        q = np.load(feature_path(image_id), mmap_mode="r").reshape(-1, 128)
-        return q[r.choice(len(q), 60, replace=False)]
-
-    with ThreadPoolExecutor(6) as pool:
-        background = unit(np.stack(list(pool.map(ordinary, scans))), scale)
-
-    mistakes = [[] for _ in hidden]
-    fake = {p["id"]: unit(np.load(feature_path(p["id"])), scale) for p in planes}
-    results = []
-    for step in range(ROUNDS + 1):
-        thetas = []
-        for m, hide in enumerate(hidden):
-            keep = ~torch.isin(examples["who"], torch.tensor(sorted(hide), device="cuda"))
-            usual = (background if m == final else background[train_half]).flatten(0, 1)
-            n_pos = examples["w"][keep & (examples["y"] == 1)].sum()
-            parts = [(examples["x"][keep], examples["y"][keep], examples["w"][keep])]
-            for extra in [usual, *([torch.cat(mistakes[m])] if mistakes[m] else [])]:
-                n = len(extra)
-                parts.append((extra.float(), torch.zeros(n, device="cuda"), torch.full((n,), n_pos / n, device="cuda")))
-            thetas.append(fit(*(torch.cat(c) for c in zip(*parts))))
-        thetas = torch.stack(thetas)
-        values, places, features = sweep(scans, thetas, scale, f"round {step}")
-
-        for n, plane in enumerate(planes):
-            x, y, w, h = plane["box"]
-            grid = score_grid(fake[plane["id"]], thetas)
-            area = grid[:, y // PATCH : (y + h - 1) // PATCH + 1, x // PATCH : (x + w - 1) // PATCH + 1]
-            for test, m in (("new angle", n), ("new design", len(planes) + list(DESIGNS).index(designs[n]))):
-                score = area[m].max()
-                judged = values[~train_half, m, 0]
-                results.append({
-                    "id": plane["id"], "design": designs[n], "test": test, "round": step,
-                    "score": score.item(), "ahead": int((judged > score).sum()), "judged": len(judged),
-                })
-        table = pl.DataFrame(results).filter(pl.col("round") == step)
+    results, mined = [], []
+    for step, thetas, scores, places in mine_and_refit(examples, folds, background, scans, train_half, scale):
+        found = evaluate(planes, thetas, scores, train_half, scale)
+        results += [{**r, "round": step} for r in found]
+        detections = as_detections(scans, scores[:, -1], places[:, -1])
+        mined.append(detections.head(100).with_columns(round=pl.lit(step)))
         for test in ("new angle", "new design"):
-            ahead = table.filter(pl.col("test") == test)["ahead"]
-            print(f"round {step}, {test}: scans ranked above each plane {ahead.to_list()}, median {ahead.median():.0f} of {len(judged)}")
-        if step < ROUNDS:
-            for m in range(len(hidden)):
-                f = features[:, m] if m == final else features[train_half, m]
-                mistakes[m].append(f[:, :5].flatten(0, 1))
+            ahead = [r["ahead"] for r in found if r["test"] == test]
+            print(f"round {step}, {test}: scans ranked above each plane {ahead}, median {np.median(ahead):.0f} of {found[0]['judged']}")
 
     tmp = CLASSIFIER.with_suffix(".tmp.npz")
     np.savez(tmp, thetas=thetas.cpu().numpy(), ids=[p["id"] for p in planes])
     tmp.replace(CLASSIFIER)
+    np.savez(
+        EXAMPLES, x=examples["x"].half().cpu().numpy(), **{k: examples[k].cpu().numpy() for k in ("y", "w", "who")},
+        background=background.half().cpu().numpy(), train_half=in_training,
+    )
     pl.DataFrame(results).write_parquet(CLASSIFIER_TEST)
-    v, p = values[:, final].cpu().numpy(), places[:, final].cpu().numpy()
-    pl.DataFrame({
-        "id": np.repeat(scans, SPOTS), "spot": np.tile(np.arange(SPOTS), len(scans)),
-        "score": v.ravel(), "x": p.ravel() % 289 * PATCH, "y": p.ravel() // 289 * PATCH,
-    }).filter(pl.col("score").is_finite()).sort("score", descending=True).write_parquet(DETECTIONS)
+    pl.concat(mined).write_parquet(MINED)
+    detections.write_parquet(DETECTIONS)
     print(f"done in {time.perf_counter() - started:.0f} s")
 
 

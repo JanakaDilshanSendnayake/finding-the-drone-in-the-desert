@@ -29,12 +29,11 @@ SCHEMA = {
 
 def find_images() -> list[tuple[str, str, Path]]:
     """(split, capture, path) for every photo. Masks are deliberately excluded."""
-    found = [("scans", "scans", p) for p in (DATASET / "scans/scans").iterdir()]
-    for folder in sorted((DATASET / "images_with_plane/imports_day3").glob("Map_Capture__*")):
-        started = folder.name.split("T")[1][:5].replace("-", ":")
-        found += [("blind_test", f"flight {started} UTC", p) for p in folder.iterdir()]
-    for folder in DATASET.glob("find_plane_synthetic_data*/find_plane_synthetic_data"):
-        found += [("synthetic", "synthetic", p) for p in folder.iterdir()]
+    found = [("scans", "scans", p) for p in (DATASET / "scans").glob("*/*")]
+    for folder in (DATASET / "blind_test").glob("flight_*"):  # e.g. flight_1_2127utc
+        started = folder.name.split("_")[2]
+        found += [("blind_test", f"flight {started[:2]}:{started[2:4]} UTC", p) for p in folder.glob("*/*")]
+    found += [("synthetic", "synthetic", p) for p in (DATASET / "synthetic/images").iterdir()]
     return sorted(f for f in found if f[2].suffix.lower() in {".jpg", ".jpeg"})
 
 
@@ -43,12 +42,16 @@ def degrees(dms, ref) -> float:
     return (d + m / 60 + s / 3600) * (-1 if ref in ("S", "W") else 1)
 
 
+def mask_path(image_path: Path) -> Path:
+    return image_path.parents[1] / "masks" / f"{image_path.stem}_mask.png"
+
+
 def mask_box(image_path: Path) -> list[int] | None:
     """[x, y, w, h] of the plane. The synthetic masks store it in the ALPHA channel."""
-    mask_path = image_path.with_name(image_path.stem + "_mask.png")
-    if not mask_path.exists():
+    mask = mask_path(image_path)
+    if not mask.exists():
         return None
-    ys, xs = np.nonzero(np.asarray(Image.open(mask_path).getchannel("A")) > 127)
+    ys, xs = np.nonzero(np.asarray(Image.open(mask).getchannel("A")) > 127)
     x, y = int(xs.min()), int(ys.min())
     return [x, y, int(xs.max()) - x + 1, int(ys.max()) - y + 1]
 

@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Finding a drone in the desert</title>
+<meta name="description" content="Four ways of finding one lost plane in 4,130 desert drone photos, with every photo open to explore.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M4 5l25 11L4 27l5-11z' fill='%23e8590c'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="#benchmark">Finding a drone in the desert</a>
+  <nav aria-label="Pages">
+    <a href="#benchmark">Benchmark</a>
+    <a href="#explore">Explore the photos</a>
+    <a href="#story">How it works</a>
+  </nav>
+</header>
+
+<main id="main" tabindex="-1">
+  <p id="problem" class="problem" hidden></p>
+
+  <section id="page-benchmark" hidden>
+    <div class="intro">
+      <h1>Finding a <s>needle</s> drone in the <s>haystack</s> desert</h1>
+      <p>A radio-controlled jet was lost in the desert, and a second drone took 4,130 photos looking for it. Each method
+        below turns those photos into one ranked list of close-ups. The score is simple: <strong>how far down the list is the
+        real plane?</strong></p>
+    </div>
+    <figure class="ranks">
+      <div id="rank-chart"></div>
+      <figcaption>Close-ups to check before reaching the plane. The scale grows tenfold at each line, and further left is better.</figcaption>
+    </figure>
+    <div class="scroll"><table id="table"></table></div>
+    <p class="note" id="table-note"></p>
+
+    <h2 id="walk-title">Search the list yourself</h2>
+    <p>Pick a method and choose how many close-ups you're willing to look at.</p>
+    <div class="controls">
+      <div class="tabs" id="methods" role="group" aria-label="Method"></div>
+      <label class="wide">Close-ups to check <output id="budget-out"></output>
+        <input type="range" id="budget" min="0" max="100" step="1">
+      </label>
+      <label class="check"><input type="checkbox" id="reveal"> Mark the plane</label>
+    </div>
+    <form id="words" class="words" hidden>
+      <label>Describe what to look for
+        <input type="text" id="prompt" maxlength="200" autocomplete="off">
+      </label>
+      <button type="submit">Sort by this</button>
+      <button type="button" id="reset" class="quiet">Use the original</button>
+      <p id="words-note" class="note"></p>
+    </form>
+    <p id="verdict" class="verdict" aria-live="polite"></p>
+    <div id="crops" class="crops"></div>
+    <div class="pager" id="crop-pager"></div>
+  </section>
+
+  <section id="page-explore" hidden>
+    <h1 class="slim">Explore the photos</h1>
+    <div class="explore">
+      <form id="filters" class="filters">
+        <fieldset><legend>Set</legend><div class="tabs" id="split" role="group" aria-label="Set"></div>
+          <p class="note" id="split-note"></p></fieldset>
+        <fieldset><legend>Camera</legend><div class="tabs" id="camera" role="group" aria-label="Camera"></div></fieldset>
+        <label>Name contains <input type="search" id="name" placeholder="S1009" autocomplete="off"></label>
+        <div id="ranges"></div>
+        <label>Sort by
+          <select id="sort"></select>
+        </label>
+        <label class="check"><input type="checkbox" id="descending"> Highest first</label>
+        <button type="button" id="clear" class="quiet">Clear filters</button>
+      </form>
+      <div>
+        <div id="map-box" hidden>
+          <p class="note">Each dot is a photo from the later flight. Drag a box to keep only the photos taken there.
+            <button type="button" id="map-clear" class="quiet" hidden>Clear the box</button></p>
+          <svg id="map" role="img" aria-label="Map of the later flight"></svg>
+        </div>
+        <p id="count" class="count" aria-live="polite"></p>
+        <div id="grid" class="grid"></div>
+        <div class="pager" id="grid-pager"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="page-story" hidden><article id="story" class="story"></article></section>
+</main>
+
+<dialog id="viewer" aria-label="Photo viewer">
+  <div class="bar">
+    <span id="v-title"></span>
+    <button type="button" id="v-prev" aria-label="Previous photo">‹</button>
+    <button type="button" id="v-next" aria-label="Next photo">›</button>
+    <button type="button" id="v-out" aria-label="Zoom out">−</button>
+    <button type="button" id="v-in" aria-label="Zoom in">+</button>
+    <button type="button" id="v-fit">Fit</button>
+    <button type="button" id="v-spot">Zoom to spot</button>
+    <button type="button" id="v-close" aria-label="Close">✕</button>
+  </div>
+  <canvas id="canvas"></canvas>
+  <div class="bar low">
+    <label id="v-heat-label">Heatmap
+      <select id="v-heat"><option value="">Off</option><option value="classifier">Classifier</option><option value="anomaly">Anomaly search</option></select>
+    </label>
+    <label>Strength <input type="range" id="v-fade" min="0" max="1" step="0.05" value="0.7"></label>
+    <button type="button" id="v-twin">Thermal</button>
+    <span id="v-facts"></span>
+  </div>
+</dialog>
+<script src="config.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

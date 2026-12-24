@@ -8,6 +8,7 @@ dependencies = [
     "altair>=6.4.0",
     "anywidget>=0.11.0",
     "marimo>=0.26.1",
+    "markdown>=3.11.4",
     "numpy>=2.5.5",
     "open-clip-torch>=4.3.0",
     "pillow>=13.0.0",
